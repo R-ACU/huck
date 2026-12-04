@@ -1,0 +1,112 @@
+[package]
+name = "huck"
+version = "0.2.0"
+edition = "2021"
+description = "Peer-to-peer file sending between friends"
+
+[[bin]]
+name = "huck"
+path = "src/main.rs"
+
+[[bin]]
+# Asset tool only: rasterizes assets/brand/*.svg into icon.ico and the tray
+# glyphs (cargo run --bin huck-brand). Never shipped.
+name = "huck-brand"
+path = "src/bin/huck-brand.rs"
+
+[[bin]]
+# Release tool only (keygen, sign, verify); never shipped. The private key
+# lives in %USERPROFILE%\.toss-signing, never in this folder.
+name = "huck-sign"
+path = "src/bin/huck-sign.rs"
+
+[lib]
+name = "huck"
+path = "src/lib.rs"
+
+[[test]]
+# uses add_test_blob (in-memory EICAR), which only exists with testhooks
+name = "e2e"
+path = "tests/e2e.rs"
+required-features = ["testhooks"]
+
+[dependencies]
+# --- network / core ---
+iroh = "1.6"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "process", "net"] }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+data-encoding = "2"
+rand = "0.9"
+dirs = "6"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+parking_lot = "0.12"
+tokio-util = { version = "0.7", features = ["io"] }
+# VirusTotal over HTTPS: rustls with ring (same provider as iroh), no OpenSSL, no aws-lc
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "multipart", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# self-update: Ed25519 signatures (same major version iroh already pulls in)
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
+
+# --- ui ---
+eframe = { version = "0.36.2", default-features = false, features = ["default_fonts", "glow"] }
+egui = "0.36.2"
+raw-window-handle = "0.6.2"
+image = { version = "0.25", default-features = false, features = ["png"] }
+# brand art (logo, tray glyphs, app icon) rasterized from the SVGs in assets/brand
+resvg = { version = "0.46", default-features = false }
+tray-icon = "0.28"
+rfd = "0.18"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_UI_HiDpi",
+    "Win32_System_Threading",
+    "Win32_System_Registry",
+    "Win32_Globalization",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Authorization",
+    "Win32_System_Pipes",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_ProcessStatus",
+    "Win32_Storage_FileSystem",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Com",
+    "Win32_System_SystemServices",
+    "Win32_UI_Shell_Common",
+    "Win32_System_Console",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[features]
+# Attach a console for log output while keeping windows_subsystem = "windows".
+console = []
+# Test backdoors for the unattended two-instance and updater tests
+# (HUCK_AUTO_ACCEPT, HUCK_TEST_*, --export-code, in-memory EICAR, HUCK_UPDATE_BASE).
+# Release builds never enable it; tools/live-start.ps1 builds the testhooks profile.
+testhooks = []
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+codegen-units = 4
+
+# Separate output folder (target\testhooks) so a test build never sits where a release exe is expected.
+[profile.testhooks]
+inherits = "release"
+lto = false
+codegen-units = 16
+
+[profile.dev.package."*"]
+opt-level = 2

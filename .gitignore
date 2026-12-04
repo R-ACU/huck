@@ -1,0 +1,9 @@
+/target/
+# internal docs, never public
+AGENTS.md
+CLAUDE.md
+TODO.md
+# internal screenshots (public ones live in docs/)
+/shots/
+notes.md
+*.sig
