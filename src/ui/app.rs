@@ -59,6 +59,11 @@ pub struct HuckApp {
     /// Screenshot mode: paint the cover shown while files are dragged over.
     pub shot_drag: bool,
     pub notifier: Notifier,
+    /// Tray popup while it is open (or sliding away).
+    pub popup: Option<super::popup::Popup>,
+    pub popup_gate: super::popup::Gate,
+    /// Sent from the popup: its notification follows once the popup is gone.
+    pub pending_out: Option<super::popup::PendingOut>,
     pub signals: Arc<Signals>,
     pub shot: Option<shot::Shot>,
     pub hidden: bool,
@@ -83,6 +88,7 @@ pub struct HuckApp {
 
 impl HuckApp {
     pub fn new(cc: &eframe::CreationContext<'_>, eng: Link, opts: UiOptions, signals: Arc<Signals>) -> Self {
+        super::link::trace("app-new");
         super::theme::install_fonts(&cc.egui_ctx);
         super::theme::style(&cc.egui_ctx);
 
@@ -140,6 +146,9 @@ impl HuckApp {
             shot_row_hover: None,
             shot_drag: false,
             notifier: Notifier::default(),
+            popup: None,
+            popup_gate: super::popup::Gate::default(),
+            pending_out: None,
             signals,
             shot,
             hidden: opts.minimized,
@@ -276,8 +285,14 @@ impl HuckApp {
     /// process once the window is closed and no notification is left.
     fn report_status(&mut self) {
         let st = UiStatus {
-            idle: self.hidden && self.notifier.is_empty() && self.pick_rx.is_none() && self.folder_rx.is_none(),
+            idle: self.hidden
+                && self.popup.is_none()
+                && self.pending_out.is_none()
+                && self.notifier.is_empty()
+                && self.pick_rx.is_none()
+                && self.folder_rx.is_none(),
             window: !self.hidden,
+            popup: self.popup.is_some(),
             looking: self.looking_at(),
             ev_seen: self.eng.ev_seen(),
         };
@@ -601,17 +616,29 @@ impl eframe::App for HuckApp {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.frame += 1;
+        if self.frame == 1 {
+            super::link::trace("first-pass");
+        }
         let ctx = ui.ctx().clone();
         let mut notices = Vec::new();
         if self.shot.is_none() {
-            let (show, n) = self.eng.take_events();
-            notices = n;
+            let ev = self.eng.take_events();
+            notices = ev.notices;
             self.m = self.eng.snapshot();
             huck::i18n::set_lang(self.m.settings.language);
             self.up = self.eng.update_state();
             self.unread = self.eng.unread();
-            if show {
+            if ev.settings {
+                self.open_settings(None);
+            }
+            if ev.show || ev.settings {
+                if let Some(p) = self.popup.as_mut() {
+                    p.close_for_app();
+                }
                 self.show_window(&ctx);
+            }
+            for tray in ev.popups {
+                self.popup_click(&ctx, tray);
             }
         }
         let focused = self.main_focused;
@@ -669,7 +696,7 @@ impl eframe::App for HuckApp {
             }
         }
         #[cfg(feature = "testhooks")]
-        if let Some(dt) = self.droptest.as_mut() {
+        if let Some(dt) = self.droptest.as_mut().filter(|d| !d.popup) {
             let ready = !dt.want_friend || self.sel.as_deref().is_some_and(|p| self.m.is_friend(p));
             if dt.step(self.main_hwnd, ready) {
                 ctx.request_repaint_after(Duration::from_millis(16));
@@ -685,6 +712,18 @@ impl eframe::App for HuckApp {
 impl HuckApp {
     /// Notifications, timers and the status for the service (every pass).
     fn after_window(&mut self, ctx: &egui::Context) {
+        self.popup_frame(ctx);
+        #[cfg(feature = "testhooks")]
+        if let Some(dt) = self.droptest.as_mut().filter(|d| d.popup) {
+            if let Some((hwnd, ready)) = self.popup.as_ref().map(super::popup::Popup::test_target) {
+                if dt.step(hwnd, ready) {
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                } else {
+                    self.droptest = None;
+                }
+            }
+        }
+        self.out_notes();
         let m = self.m.clone();
         let actions = self.notifier.show(ctx, &m);
         for a in actions {
@@ -716,6 +755,10 @@ impl HuckApp {
         let full = ui.max_rect();
         if shot::is_notify(self) {
             shot::notify_view(self, ui, full);
+            return;
+        }
+        if shot::is_popup(self) {
+            shot::popup_view(self, ui, full);
             return;
         }
         ui.painter().rect_filled(full, 0.0, th.window);

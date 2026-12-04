@@ -55,3 +55,20 @@ pub const UPDATE_ASSET: &str = "huck.exe";
 /// Ed25519 public key (hex) that every update must be signed with. The private
 /// half lives outside the project (see AGENTS.md); without it there are no updates.
 pub const UPDATE_PUBLIC_KEY: &str = "69a9c7e364e1e8322b4313d06bd938685ab64b9c779067df9e202cd80d777b5a";
+
+// ---- installation (see install.rs)
+
+/// AppUserModelID: set by every Huck process and stored in the Start menu
+/// shortcut, so taskbar, pinning and the shortcut belong together.
+pub const AUMID: &str = "RACU.Huck";
+
+/// Publisher in "Apps" (Windows settings) and CompanyName in the exe.
+pub const PUBLISHER: &str = "R-ACU";
+
+/// Folder under `%LOCALAPPDATA%\Programs`, name of the Start menu shortcut
+/// (`<name>.lnk`) and of the uninstall entry.
+pub const INSTALL_NAME: &str = APP_NAME;
+
+/// Second release asset with the same bytes as [`UPDATE_ASSET`]: the file
+/// people download by hand. Updates keep using `UPDATE_ASSET`.
+pub const SETUP_ASSET: &str = "Huck-Setup.exe";

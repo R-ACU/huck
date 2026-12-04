@@ -5,7 +5,9 @@
 # Steps: set the version in Cargo.toml, `cargo build --release` (no testhooks),
 # refuse an exe that contains test backdoors, sign it with the private key from
 # %USERPROFILE%\.toss-signing (huck-sign), verify the signature against brand.rs,
-# copy exe + .sig under the asset name from brand.rs, draft notes.
+# copy exe + .sig under the asset name from brand.rs (what installed apps update
+# from) and the same exe once more as the setup asset (what people download:
+# started from Downloads it installs itself), draft notes.
 param(
     [Parameter(Mandatory = $true)][string]$Version,
     [string]$Notes,
@@ -30,6 +32,7 @@ function Get-BrandConst([string]$name) {
 $owner = Get-BrandConst 'UPDATE_OWNER'
 $repo = Get-BrandConst 'UPDATE_REPO'
 $asset = Get-BrandConst 'UPDATE_ASSET'
+$setupAsset = Get-BrandConst 'SETUP_ASSET'
 $app = Get-BrandConst 'APP_NAME'
 if ((Get-BrandConst 'UPDATE_PUBLIC_KEY') -match '^0+$') { throw 'UPDATE_PUBLIC_KEY in brand.rs is not set' }
 
@@ -64,6 +67,10 @@ $dist = Join-Path $root "target\dist\v$Version"
 New-Item -ItemType Directory -Force $dist | Out-Null
 Copy-Item $exe (Join-Path $dist $asset) -Force
 Copy-Item "$exe.sig" (Join-Path $dist "$asset.sig") -Force
+# same bytes under the name people download (Huck-Setup.exe); updates keep using huck.exe + .sig
+Copy-Item $exe (Join-Path $dist $setupAsset) -Force
+$info = (Get-Item $exe).VersionInfo
+if ($info.FileDescription -ne $app -or $info.ProductVersion -ne $Version) { throw "version resource says '$($info.FileDescription)' $($info.ProductVersion), expected '$app' $Version" }
 
 # --- 6. release notes (English). Without -Notes a draft is written to fill in.
 $notesFile = Join-Path $dist 'notes.md'
@@ -86,8 +93,9 @@ Write-Host ""
 Write-Host "release folder: $dist"
 Write-Host "  $asset  sha256 $hash"
 Write-Host "  $asset.sig"
+Write-Host "  $setupAsset  (same bytes as $asset)"
 Write-Host "  notes.md"
-$cmd = "gh release create v$Version `"$dist\$asset`" `"$dist\$asset.sig`" --repo $owner/$repo --title `"$app $Version`" --notes-file `"$notesFile`""
+$cmd = "gh release create v$Version `"$dist\$setupAsset`" `"$dist\$asset`" `"$dist\$asset.sig`" --repo $owner/$repo --title `"$app $Version`" --notes-file `"$notesFile`""
 if (-not $Publish) {
     Write-Host ""
     Write-Host 'Not published. Check notes.md, then run this script again with -Publish, or:'
@@ -96,6 +104,6 @@ if (-not $Publish) {
 }
 if ((Get-Content $notesFile -Raw) -match 'TODO') { throw "notes.md still contains TODO: $notesFile" }
 if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { throw 'gh (GitHub CLI) not found' }
-gh release create "v$Version" (Join-Path $dist $asset) (Join-Path $dist "$asset.sig") --repo "$owner/$repo" --title "$app $Version" --notes-file $notesFile
+gh release create "v$Version" (Join-Path $dist $setupAsset) (Join-Path $dist $asset) (Join-Path $dist "$asset.sig") --repo "$owner/$repo" --title "$app $Version" --notes-file $notesFile
 if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
 Write-Host "published v$Version to $owner/$repo"

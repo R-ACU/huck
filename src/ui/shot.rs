@@ -13,7 +13,12 @@
 //! selected friend / on the empty start page), staged (dropped files waiting,
 //! friends to pick, one hovered), staged-empty (waiting, no friends yet),
 //! main-folder (a received folder in the history), notify-folder (folder offer),
-//! notify-longpath (friend offer, long download folder cut in the footer).
+//! notify-longpath (friend offer, long download folder cut in the footer);
+//! tray popup: popup (a friend picked, running transfers), popup-staged
+//! (files dropped first, a friend hovered), popup-empty (no friends yet),
+//! popup-sent ("Sent to Finn"), popup-drop (files dragged over it);
+//! notify-out (outgoing transfer started from the popup); install screens:
+//! setup, uninstall (see `setup.rs`).
 
 use super::app::{HuckApp, View};
 use super::settings::Page;
@@ -66,6 +71,12 @@ pub enum SView {
     MainFolder,
     NotifyFolder,
     NotifyLongPath,
+    Popup,
+    PopupStaged,
+    PopupEmpty,
+    PopupSent,
+    PopupDrop,
+    NotifyOut,
 }
 
 pub struct Shot {
@@ -115,6 +126,12 @@ impl Shot {
             "main-folder" => SView::MainFolder,
             "notify-folder" => SView::NotifyFolder,
             "notify-longpath" => SView::NotifyLongPath,
+            "popup" => SView::Popup,
+            "popup-staged" => SView::PopupStaged,
+            "popup-empty" => SView::PopupEmpty,
+            "popup-sent" => SView::PopupSent,
+            "popup-drop" => SView::PopupDrop,
+            "notify-out" => SView::NotifyOut,
             _ => SView::Main,
         };
         let path = if p.is_empty() {
@@ -147,13 +164,22 @@ impl Shot {
                 | SView::NotifySkipped
                 | SView::NotifyFolder
                 | SView::NotifyLongPath
+                | SView::NotifyOut
         )
+    }
+
+    pub fn is_popup(&self) -> bool {
+        matches!(self.view, SView::Popup | SView::PopupStaged | SView::PopupEmpty | SView::PopupSent | SView::PopupDrop)
     }
 }
 
 /// Window size for a shot view.
 pub fn window_size(spec: &str) -> Vec2 {
     let s = Shot::parse(spec);
+    let th = th();
+    if s.is_popup() {
+        return Vec2::new(th.popup_w + 2.0 * th.toast_margin, th.popup_h + 2.0 * th.toast_margin);
+    }
     match s.view {
         SView::NotifyStack => Vec2::new(860.0, 520.0),
         v if Shot::parse(spec).is_notify() => {
@@ -166,6 +192,63 @@ pub fn window_size(spec: &str) -> Vec2 {
 
 pub fn is_notify(app: &HuckApp) -> bool {
     app.shot.as_ref().is_some_and(|s| s.is_notify())
+}
+
+pub fn is_popup(app: &HuckApp) -> bool {
+    app.shot.as_ref().is_some_and(|s| s.is_popup())
+}
+
+/// The tray popup with sample data, on the screenshot wall.
+pub fn popup_view(app: &mut HuckApp, ui: &mut Ui, full: Rect) {
+    let th = th();
+    ui.painter().rect_filled(full, 0.0, th.wall);
+    let Some(view) = app.shot.as_ref().map(|s| s.view) else { return };
+    let d = demo();
+    let mut p = app.popup.take().unwrap_or_else(|| {
+        let mut p = super::popup::Popup::new(None);
+        match view {
+            SView::Popup | SView::PopupDrop => {
+                p.flow.sel = Some(d.finn.clone());
+                p.shot_drag = view == SView::PopupDrop;
+            }
+            SView::PopupStaged => {
+                let mb = 1024u64 * 1024;
+                p.flow.stage.items = vec![
+                    super::stage::Staged {
+                        path: PathBuf::from(r"C:\Users\you\Pictures\Projekt-Fotos"),
+                        name: "Projekt-Fotos".into(),
+                        dir: true,
+                        stats: Some((24, 1342 * mb)),
+                    },
+                    super::stage::Staged {
+                        path: PathBuf::from(r"C:\Users\you\Music\Mix_final_v3.wav"),
+                        name: "Mix_final_v3.wav".into(),
+                        dir: false,
+                        stats: Some((1, 104 * mb)),
+                    },
+                ];
+                p.shot_hover = Some(d.jonas.clone());
+            }
+            SView::PopupSent => {
+                p.flow.sent = Some(super::popup::Sent {
+                    name: "Finn".into(),
+                    what: format!("Projekt-Fotos {}", huck::i18n::fill(huck::i18n::t().and_more, &[("n", "1")])),
+                    at: std::time::Instant::now(),
+                });
+            }
+            _ => {}
+        }
+        p
+    });
+    if view == SView::PopupEmpty {
+        app.m.contacts.clear();
+        app.m.requests.clear();
+        app.m.history.clear();
+    }
+    let card = Rect::from_min_size(full.min + Vec2::splat(th.toast_margin), Vec2::new(th.popup_w, th.popup_h));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(card).id_salt("popup-shot"));
+    let _ = app.popup_ui(&mut child, card, &mut p, false);
+    app.popup = Some(p);
 }
 
 /// Deterministic id whose avatar color is palette entry `want`.
@@ -630,6 +713,7 @@ pub fn notify_view(app: &mut HuckApp, ui: &mut Ui, full: Rect) {
         SView::NotifyThreat => vec![NKind::Offer(24)],
         SView::NotifySkipped => vec![NKind::Offer(27)],
         SView::NotifyFolder => vec![NKind::Offer(31)],
+        SView::NotifyOut => vec![NKind::Out(3)],
         _ => vec![NKind::Request(d.sara.clone()), NKind::Offer(10), NKind::Offer(11), NKind::Offer(12)],
     };
     m.requests = d.model.requests.clone();
@@ -648,7 +732,7 @@ pub fn notify_view(app: &mut HuckApp, ui: &mut Ui, full: Rect) {
         // footer "Saves to ...": a long download folder is cut at the front
         m.download_dir = PathBuf::from(r"C:\Users\you\AppData\Local\Temp\Empfangen-vom-Testkollegen-mit-langem-Namen\toss-testkollege-downloads");
     }
-    if !matches!(view, SView::NotifyRequest | SView::NotifyStack | SView::NotifyOffer | SView::NotifyLongPath | SView::NotifyProgress | SView::NotifyFolder) {
+    if !matches!(view, SView::NotifyRequest | SView::NotifyStack | SView::NotifyOffer | SView::NotifyLongPath | SView::NotifyProgress | SView::NotifyFolder | SView::NotifyOut) {
         scan_demo(&mut d, true);
         m = d.model.clone();
     }

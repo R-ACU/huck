@@ -122,6 +122,10 @@ pub struct Theme {
     pub set_w: f32,
     /// Card with the staged files.
     pub stage_w: f32,
+    /// Tray popup (logical px) and its gap to taskbar and screen edge.
+    pub popup_w: f32,
+    pub popup_h: f32,
+    pub popup_edge: f32,
     /// Column of the first-start screen.
     pub onboard_w: f32,
     /// Settings navigation panel (as wide as the friends list).
@@ -246,6 +250,9 @@ pub const THEME: Theme = Theme {
     toast_gap: 10.0,
     set_w: 560.0,
     stage_w: 480.0,
+    popup_w: 360.0,
+    popup_h: 480.0,
+    popup_edge: 12.0,
     onboard_w: 340.0,
     set_nav_w: 272.0,
     nav_item_h: 36.0,

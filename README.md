@@ -17,13 +17,13 @@ Discord says the clip is too big, Google Drive wants you to wait for the upload,
 - **Direct and encrypted.** Files go peer to peer over QUIC ([iroh](https://github.com/n0-computer/iroh)), end-to-end encrypted. If a direct connection is not possible, traffic is relayed, still encrypted.
 - **Friends, not links.** Share your code once, then send to your friends with a single drag and drop. Your code is always hidden on screen, so you can stream without leaking it, and you can renew it at any time.
 - **Folders without zipping.** Drop a folder and your friend gets the same folder, structure and all.
-- **Always ready, barely there.** Huck runs in the tray at around 6 MB of memory. When something arrives, a small notification slides in with Accept and Decline.
+- **Always ready, barely there.** Huck runs in the tray at around 6 MB of memory. Click the tray icon, drop files on a friend and they are on their way, without opening the app. When something arrives, a small notification slides in with Accept and Decline.
 - **Checked before it lands.** Files from people you have not saved yet are checked with VirusTotal (hash lookup, nothing is uploaded) and Windows Defender in a quarantine folder before they reach your Downloads.
 - **Updates itself.** New versions are signed and installed with one click.
 
 ## Download
 
-Get `huck.exe` from the [latest release](https://github.com/R-ACU/huck/releases/latest) and put it in a folder of its own, for example `%LOCALAPPDATA%\Huck`. No installer needed.
+Get `Huck-Setup.exe` from the [latest release](https://github.com/R-ACU/huck/releases/latest), double-click it and click **Install**. Huck installs for your Windows user only (no admin rights), adds itself to the Start menu and starts. Uninstall it like any other app under **Settings › Apps**.
 
 Windows SmartScreen may warn on first start because the app is not code-signed yet: click **More info**, then **Run anyway**.
 

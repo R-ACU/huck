@@ -94,7 +94,7 @@ async fn round_trip() {
         },
         ToService::Cmd { seq: 3, cmd: Cmd::Decide { tid: 7, accept: true } },
         ToService::Cmd { seq: 4, cmd: Cmd::UpdateInstall },
-        ToService::Status(UiStatus { idle: true, window: false, looking: Some("peer".into()), ev_seen: 9 }),
+        ToService::Status(UiStatus { idle: true, window: false, popup: false, looking: Some("peer".into()), ev_seen: 9 }),
     ];
     for m in &up {
         c.tx.send(ipc::encode(m).unwrap()).unwrap();
@@ -122,6 +122,8 @@ async fn round_trip() {
     s.tx.send(ipc::encode(&ToUi::State(Box::new(snap))).unwrap()).unwrap();
     s.tx.send(ipc::encode(&ToUi::Event { seq: 3, ev: Event::Notice(Notice::Offer(7)) }).unwrap()).unwrap();
     s.tx.send(ipc::encode(&ToUi::Event { seq: 4, ev: Event::Show }).unwrap()).unwrap();
+    s.tx.send(ipc::encode(&ToUi::Event { seq: 5, ev: Event::Popup { tray: Some([1800, 1040, 1824, 1080]) } }).unwrap()).unwrap();
+    s.tx.send(ipc::encode(&ToUi::Event { seq: 6, ev: Event::Settings }).unwrap()).unwrap();
     s.tx.send(ipc::encode(&ToUi::Quit).unwrap()).unwrap();
 
     assert!(matches!(recv(&mut c.rx).await.unwrap(), ToUi::Hello { proto: ipc::PROTO, pid: 1, .. }));
@@ -142,6 +144,8 @@ async fn round_trip() {
     assert_eq!((got.ack, got.unread, got.vt_key.len()), (4, unread, 64));
     assert!(matches!(recv(&mut c.rx).await.unwrap(), ToUi::Event { seq: 3, ev: Event::Notice(Notice::Offer(7)) }));
     assert!(matches!(recv(&mut c.rx).await.unwrap(), ToUi::Event { seq: 4, ev: Event::Show }));
+    assert!(matches!(recv(&mut c.rx).await.unwrap(), ToUi::Event { seq: 5, ev: Event::Popup { tray: Some([1800, 1040, 1824, 1080]) } }));
+    assert!(matches!(recv(&mut c.rx).await.unwrap(), ToUi::Event { seq: 6, ev: Event::Settings }));
     assert!(matches!(recv(&mut c.rx).await.unwrap(), ToUi::Quit));
 }
 

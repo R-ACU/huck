@@ -11,8 +11,10 @@ pub mod link;
 pub mod logo;
 pub mod notify;
 pub mod pane;
+pub mod popup;
 pub mod scanbox;
 pub mod settings;
+pub mod setup;
 pub mod onboard;
 pub mod shot;
 pub mod sidebar;
@@ -74,8 +76,25 @@ pub fn run_process(service_pid: Option<u32>) -> anyhow::Result<()> {
     )
 }
 
+/// Install screen (huck.exe started outside the install folder).
+pub fn run_setup(t: huck::install::Targets) -> anyhow::Result<()> {
+    setup::run(setup::Mode::Install, Some(t), None)
+}
+
+/// `--uninstall`: confirm, then remove. A testhooks build without a test
+/// install root only shows that it would not touch anything.
+pub fn run_uninstall() -> anyhow::Result<()> {
+    let t = huck::install::Targets::current().filter(huck::install::writes_allowed);
+    setup::run(setup::Mode::Uninstall, t, None)
+}
+
 /// `--shot=<view>@<file.png>`: sample data, no service.
 pub fn run_shot(spec: String) -> anyhow::Result<()> {
+    let (view, path) = spec.split_once('@').unwrap_or((spec.as_str(), ""));
+    if view == "setup" || view == "uninstall" {
+        let path = if path.is_empty() { format!("shots/{view}.png") } else { path.to_string() };
+        return setup::run_shot(view, std::path::PathBuf::from(path));
+    }
     let signals = Arc::new(Signals::default());
     let link = Link::offline(shot::demo().model, shot::update_state(&spec), signals.clone());
     run(

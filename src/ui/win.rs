@@ -165,3 +165,77 @@ pub fn find_own_window(title: &str) -> Option<HWND> {
     }
     ctx.found
 }
+
+/// Work area and monitor rectangle (physical px: left, top, right, bottom)
+/// and scale of the monitor at `pt` (the mouse pointer for `None`).
+pub fn monitor_at(pt: Option<(i32, i32)>) -> ([i32; 4], [i32; 4], f32) {
+    unsafe {
+        let mut p = POINT::default();
+        match pt {
+            Some((x, y)) => p = POINT { x, y },
+            None => {
+                let _ = GetCursorPos(&mut p);
+            }
+        }
+        let mon = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let r = |r: RECT| [r.left, r.top, r.right, r.bottom];
+        let (work, full) = if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            (r(mi.rcWork), r(mi.rcMonitor))
+        } else {
+            ([0, 0, 1920, 1040], [0, 0, 1920, 1080])
+        };
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        (work, full, dx as f32 / 96.0)
+    }
+}
+
+/// Window rectangle (physical px: left, top, right, bottom).
+pub fn window_rect(hwnd: HWND) -> Option<[i32; 4]> {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
+    Some([r.left, r.top, r.right, r.bottom])
+}
+
+/// Move and size a window (physical px), keep it topmost, never activate.
+pub fn set_topmost_rect(hwnd: HWND, r: [i32; 4]) {
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), r[0], r[1], r[2] - r[0], r[3] - r[1], SWP_NOACTIVATE);
+    }
+}
+
+/// The tray popup: topmost, out of Alt+Tab and the taskbar, but it may take
+/// focus (it was opened on purpose; unlike notifications).
+pub fn make_popup(hwnd: HWND) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_NOACTIVATE.0 as isize));
+    }
+}
+
+/// Bring our own window to the front and give it the keyboard focus. Works
+/// when the service allowed us the foreground (tray click) or we have it.
+pub fn activate(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{BringWindowToTop, SetForegroundWindow};
+    unsafe {
+        let _ = BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd).as_bool()
+    }
+}
+
+/// Is our window the foreground window?
+pub fn is_foreground(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    unsafe { GetForegroundWindow() == hwnd }
+}
+
+/// Is a mouse button held down right now (a click or a drag in progress)?
+pub fn mouse_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
+    unsafe { [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|k| (GetAsyncKeyState(k.0 as i32) as u16) & 0x8000 != 0) }
+}

@@ -334,6 +334,36 @@ pub struct Texts {
     pub onboard_continue: &'static str,
     pub counting: &'static str,
     pub send_to_btn: &'static str,
+    /// Popup: the drop zone.
+    pub popup_drop: &'static str,
+    /// Popup drop zone with a friend picked.
+    pub popup_drop_to: &'static str,
+    /// Popup drop zone without a friend picked.
+    pub popup_drop_pick: &'static str,
+    /// Popup with files waiting: label above the friends.
+    pub popup_pick: &'static str,
+    /// Popup after sending (about a second, then it closes).
+    pub popup_sent: &'static str,
+    /// Popup: running transfers.
+    pub popup_transfers: &'static str,
+    /// Notification of an outgoing transfer.
+    pub to_name: &'static str,
+    /// Popup transfer line of an outgoing transfer.
+    pub popup_to: &'static str,
+    /// Install screen (huck.exe started outside the install folder).
+    pub setup_title: &'static str,
+    pub setup_install: &'static str,
+    pub setup_busy: &'static str,
+    pub setup_failed: &'static str,
+    /// Uninstall screen (huck.exe --uninstall).
+    pub un_title: &'static str,
+    pub un_data: &'static str,
+    pub un_data_sub: &'static str,
+    pub un_btn: &'static str,
+    pub un_busy: &'static str,
+    pub un_done: &'static str,
+    pub un_failed: &'static str,
+    pub un_test_only: &'static str,
 }
 
 pub static DE: Texts = Texts {
@@ -602,6 +632,26 @@ pub static DE: Texts = Texts {
     onboard_continue: "Weiter",
     counting: "wird gezählt …",
     send_to_btn: "Senden",
+    popup_drop: "Dateien oder Ordner hierher ziehen",
+    popup_drop_to: "Geht sofort an {name}",
+    popup_drop_pick: "Danach einen Freund wählen",
+    popup_pick: "An wen?",
+    popup_sent: "An {name} gesendet",
+    popup_transfers: "Übertragungen",
+    to_name: "An {name}",
+    popup_to: "an {name}",
+    setup_title: "{app} installieren",
+    setup_install: "Installieren",
+    setup_busy: "Wird installiert …",
+    setup_failed: "Installation fehlgeschlagen: {e}",
+    un_title: "{app} deinstallieren?",
+    un_data: "Auch meine Daten löschen",
+    un_data_sub: "Freunde, dein Code und die Einstellungen",
+    un_btn: "Deinstallieren",
+    un_busy: "Wird entfernt …",
+    un_done: "{app} wurde entfernt",
+    un_failed: "Nicht alles ließ sich entfernen: {e}",
+    un_test_only: "Diese Testversion deinstalliert nur in einem Testordner.",
 };
 
 pub static EN: Texts = Texts {
@@ -870,4 +920,24 @@ pub static EN: Texts = Texts {
     onboard_continue: "Continue",
     counting: "counting …",
     send_to_btn: "Send",
+    popup_drop: "Drop files or folders",
+    popup_drop_to: "Goes straight to {name}",
+    popup_drop_pick: "Then pick a friend",
+    popup_pick: "Send to",
+    popup_sent: "Sent to {name}",
+    popup_transfers: "Transfers",
+    to_name: "To {name}",
+    popup_to: "to {name}",
+    setup_title: "Install {app}",
+    setup_install: "Install",
+    setup_busy: "Installing …",
+    setup_failed: "Could not install: {e}",
+    un_title: "Uninstall {app}?",
+    un_data: "Also delete my data",
+    un_data_sub: "Friends, your code and settings",
+    un_btn: "Uninstall",
+    un_busy: "Removing …",
+    un_done: "{app} was removed",
+    un_failed: "Some parts could not be removed: {e}",
+    un_test_only: "This test build only uninstalls from a test folder.",
 };

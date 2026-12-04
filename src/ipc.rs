@@ -24,7 +24,7 @@ use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeS
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 /// Bumped on every incompatible change of the messages below.
-pub const PROTO: u32 = 1;
+pub const PROTO: u32 = 2;
 /// Largest message (a snapshot with a long history stays far below).
 pub const MAX_MSG: usize = 32 * 1024 * 1024;
 
@@ -48,6 +48,9 @@ pub struct UiStatus {
     pub idle: bool,
     /// Main window visible (also when minimized).
     pub window: bool,
+    /// The tray popup is open.
+    #[serde(default)]
+    pub popup: bool,
     /// Contact whose history is on screen in a focused window: their new files count as read.
     pub looking: Option<String>,
     /// Highest event number the UI has taken in. The service only lets an idle
@@ -102,8 +105,14 @@ pub enum ToUi {
 #[serde(tag = "e", content = "v", rename_all = "snake_case")]
 pub enum Event {
     Notice(Notice),
-    /// Tray click, second start: bring the main window up.
+    /// "Open Huck" in the tray menu, second start: bring the main window up.
     Show,
+    /// "Settings" in the tray menu: main window with the settings.
+    Settings,
+    /// Left click on the tray icon: open the popup above the tray (or close
+    /// it when it is open). `tray`: the icon's rectangle in physical pixels
+    /// (left, top, right, bottom), if Windows told us.
+    Popup { tray: Option<[i32; 4]> },
 }
 
 /// Everything the UI shows.

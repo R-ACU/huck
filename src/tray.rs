@@ -1,5 +1,5 @@
-//! Tray icon of the service: left click opens the window, right click shows
-//! Open / Quit. Lives on the service's main thread, which runs the Win32
+//! Tray icon of the service: left click opens the popup above the tray (send
+//! without opening the app), right click shows Open Huck / Settings / Quit. Lives on the service's main thread, which runs the Win32
 //! message loop the tray window needs (no winit, no GL).
 //!
 //! The glyph follows the taskbar: white ramp with volt block on a dark
@@ -9,7 +9,7 @@
 
 use huck::art::TRAY_SIZES;
 use huck::brand;
-use huck::i18n::t;
+use huck::i18n::{fill, t};
 use std::cell::Cell;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -28,7 +28,27 @@ pub struct Tray {
     icon: TrayIcon,
     light: Cell<bool>,
     open: MenuItem,
+    settings: MenuItem,
     quit: MenuItem,
+}
+
+/// What the tray does on clicks (all called on the tray's thread).
+pub struct Handlers {
+    /// Left click, with the icon's rectangle (physical px: left, top, right, bottom).
+    pub popup: Box<dyn Fn(Option<[i32; 4]>) + Send + Sync>,
+    /// The mouse came onto the icon or a button went down on it: a click is
+    /// likely, start the UI process now so the popup is up sooner.
+    pub warm: Box<dyn Fn() + Send + Sync>,
+    /// "Open Huck".
+    pub show: Box<dyn Fn() + Send + Sync>,
+    pub settings: Box<dyn Fn() + Send + Sync>,
+    pub quit: Box<dyn Fn() + Send + Sync>,
+}
+
+fn rect_px(r: &tray_icon::Rect) -> Option<[i32; 4]> {
+    let (x, y) = (r.position.x.round() as i32, r.position.y.round() as i32);
+    let (w, h) = (r.size.width as i32, r.size.height as i32);
+    (w > 0 && h > 0).then_some([x, y, x + w, y + h])
 }
 
 /// Is the taskbar light? Missing value (older Windows): dark.
@@ -75,8 +95,14 @@ fn icon(light: bool) -> Option<tray_icon::Icon> {
 impl Tray {
     /// Menu texts in the current language ([`WM_LANG`]).
     pub fn relabel(&self) {
-        self.open.set_text(t().tray_open);
+        self.open.set_text(fill(t().open_app, &[]));
+        self.settings.set_text(t().settings);
         self.quit.set_text(t().tray_quit);
+    }
+
+    /// The icon's rectangle (physical px: left, top, right, bottom).
+    pub fn rect(&self) -> Option<[i32; 4]> {
+        self.icon.rect().as_ref().and_then(rect_px)
     }
 
     /// Re-read the theme and swap the glyph if it changed ([`WM_THEME`]).
@@ -115,19 +141,22 @@ fn watch_theme(tid: u32) {
 }
 
 /// Must run on the thread that pumps Win32 messages.
-pub fn create(on_show: impl Fn() + Send + Sync + 'static, on_quit: impl Fn() + Send + Sync + 'static) -> Option<Tray> {
+pub fn create(h: Handlers) -> Option<Tray> {
     // real pixel sizes for the glyph and a sharp menu (the service has no other windows)
     unsafe {
         use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let menu = Menu::new();
-    let open = MenuItem::new(t().tray_open, true, None);
+    let open = MenuItem::new(fill(t().open_app, &[]), true, None);
+    let settings = MenuItem::new(t().settings, true, None);
     let quit = MenuItem::new(t().tray_quit, true, None);
     menu.append(&open).ok()?;
+    menu.append(&settings).ok()?;
     menu.append(&PredefinedMenuItem::separator()).ok()?;
     menu.append(&quit).ok()?;
     let open_id = open.id().clone();
+    let settings_id = settings.id().clone();
     let quit_id = quit.id().clone();
 
     let light = light_taskbar();
@@ -140,21 +169,27 @@ pub fn create(on_show: impl Fn() + Send + Sync + 'static, on_quit: impl Fn() + S
         .ok()?;
     watch_theme(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() });
 
-    let on_show = std::sync::Arc::new(on_show);
-    let show2 = on_show.clone();
-    TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
-        if let TrayIconEvent::Click {
+    let Handlers { popup, warm, show, settings: on_settings, quit: on_quit } = h;
+    TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| match ev {
+        TrayIconEvent::Click {
             button: MouseButton::Left,
             button_state: MouseButtonState::Up,
+            rect,
             ..
-        } = ev
-        {
-            show2();
-        }
+        } => popup(rect_px(&rect)),
+        TrayIconEvent::Enter { .. }
+        | TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Down,
+            ..
+        } => warm(),
+        _ => {}
     }));
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |ev: MenuEvent| {
         if ev.id == open_id {
-            on_show();
+            show();
+        } else if ev.id == settings_id {
+            on_settings();
         } else if ev.id == quit_id {
             on_quit();
         }
@@ -163,6 +198,7 @@ pub fn create(on_show: impl Fn() + Send + Sync + 'static, on_quit: impl Fn() + S
         icon: tray,
         light: Cell::new(light),
         open,
+        settings,
         quit,
     })
 }

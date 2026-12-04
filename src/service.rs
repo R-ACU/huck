@@ -32,6 +32,9 @@ const LINGER: Duration = Duration::ZERO;
 const CONNECT_WAIT: Duration = Duration::from_secs(15);
 /// How long `Quit` may take before a UI process we started is killed.
 const QUIT_WAIT: Duration = Duration::from_secs(3);
+/// A UI process started ahead of a likely tray click (mouse on the icon)
+/// stays this long even while it has nothing to show.
+const WARM_FOR: Duration = Duration::from_secs(4);
 
 struct UiSlot {
     /// Connection number; 0 while the process is still starting.
@@ -51,6 +54,8 @@ struct UiSlot {
     show_ev: u64,
     idle_since: Option<Instant>,
     spawned: Instant,
+    /// Started ahead of a click: kept while idle until then.
+    warm_until: Option<Instant>,
     /// Last snapshot sent (an unchanged one is not sent again).
     last_state: Option<Vec<u8>>,
     last_state_at: Option<Instant>,
@@ -70,6 +75,7 @@ impl UiSlot {
             show_ev: 0,
             idle_since: None,
             spawned: Instant::now(),
+            warm_until: None,
             last_state: None,
             last_state_at: None,
         }
@@ -108,6 +114,9 @@ struct Inner {
     st: Mutex<St>,
     main_tid: u32,
     exe: PathBuf,
+    /// Tray icon rectangle (physical px), refreshed on every click; the
+    /// testhooks popup click uses it like a real one.
+    tray_rect: Mutex<Option<[i32; 4]>>,
 }
 
 #[derive(Clone)]
@@ -146,6 +155,7 @@ pub fn run(eng: Engine, upd: Updater, rt: Handle, show: bool) -> anyhow::Result<
         }),
         main_tid: unsafe { windows::Win32::System::Threading::GetCurrentThreadId() },
         exe: std::env::current_exe()?,
+        tray_rect: Mutex::new(None),
     }));
     let s = svc.clone();
     eng.set_repaint(move || s.0.kick.notify_one());
@@ -156,11 +166,23 @@ pub fn run(eng: Engine, upd: Updater, rt: Handle, show: bool) -> anyhow::Result<
 
     let s = svc.clone();
     sys::listen_show(eng.data_dir(), move || s.show());
-    let (s1, s2) = (svc.clone(), svc.clone());
-    let tray = tray::create(move || s1.show(), move || s2.quit());
+    // the installer or uninstaller asks us to go
+    let s = svc.clone();
+    sys::listen_quit(eng.data_dir(), move || s.quit());
+    let (s1, s2, s3, s4, s5) = (svc.clone(), svc.clone(), svc.clone(), svc.clone(), svc.clone());
+    let tray = tray::create(tray::Handlers {
+        popup: Box::new(move |r| s1.popup(r)),
+        warm: Box::new(move || s5.warm()),
+        show: Box::new(move || s2.show()),
+        settings: Box::new(move || s3.settings()),
+        quit: Box::new(move || s4.quit()),
+    });
+    *svc.0.tray_rect.lock() = tray.as_ref().and_then(tray::Tray::rect);
     if show {
         svc.show();
     }
+    #[cfg(feature = "testhooks")]
+    test_popup_clicks(svc.clone());
 
     // Win32 message loop for the tray window; WM_QUIT from `quit` ends it, WM_THEME swaps the glyph.
     use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, TranslateMessage, MSG};
@@ -205,6 +227,49 @@ impl Service {
         self.send_event(&mut st, Event::Show);
     }
 
+    /// "Settings" in the tray menu: main window with the settings.
+    pub fn settings(&self) {
+        let mut st = self.0.st.lock();
+        if st.quitting {
+            return;
+        }
+        self.send_event(&mut st, Event::Settings);
+    }
+
+    /// Left click on the tray icon: the popup above the tray (the UI closes it
+    /// when it is open already). Starts a UI process if none runs.
+    pub fn popup(&self, tray: Option<[i32; 4]>) {
+        if tray.is_some() {
+            *self.0.tray_rect.lock() = tray;
+        }
+        let tray = tray.or(*self.0.tray_rect.lock());
+        let mut st = self.0.st.lock();
+        if st.quitting {
+            return;
+        }
+        self.send_event(&mut st, Event::Popup { tray });
+    }
+
+    /// The mouse is on the tray icon: start the UI process ahead of the click
+    /// (the GL start is most of a cold popup), or keep a running one a bit longer.
+    pub fn warm(&self) {
+        let mut st = self.0.st.lock();
+        if st.quitting {
+            return;
+        }
+        let until = Instant::now() + WARM_FOR;
+        if let Some(slot) = st.ui.as_mut() {
+            slot.warm_until = Some(until);
+            return;
+        }
+        trace("warm-ui");
+        if let Some(child) = self.spawn_ui() {
+            let mut slot = UiSlot::starting(child);
+            slot.warm_until = Some(until);
+            st.ui = Some(slot);
+        }
+    }
+
     /// "Quit" in the tray: end the UI, then the message loop (main thread shuts the engine down).
     pub fn quit(&self) {
         let slot = {
@@ -247,13 +312,18 @@ impl Service {
         st.ev_seq += 1;
         let seq = st.ev_seq;
         trace(&format!("event {seq} {ev:?}"));
-        let show = ev == Event::Show;
+        // the main window counts as open once it saw this event
+        let show = matches!(ev, Event::Show | Event::Settings);
+        // the user clicked: the UI may take the foreground
+        let fg = show || matches!(ev, Event::Popup { .. });
         let Ok(b) = ipc::encode(&ToUi::Event { seq, ev }) else { return };
         if let Some(slot) = st.ui.as_mut() {
             slot.last_ev = seq;
             slot.idle_since = None;
             if show {
                 slot.show_ev = seq;
+            }
+            if fg {
                 sys::allow_foreground(slot.pid);
             }
             match &slot.tx {
@@ -266,7 +336,7 @@ impl Service {
             }
         }
         if let Some(child) = self.spawn_ui() {
-            if show {
+            if fg {
                 sys::allow_foreground(Some(child.id()));
             }
             let mut slot = UiSlot::starting(child);
@@ -376,9 +446,12 @@ impl Service {
         // idle UI (window closed, nothing on screen, every event seen): end it
         let mut end = None;
         if let Some(slot) = st.ui.as_mut().filter(|s| s.tx.is_some()) {
+            let warm = slot.warm_until.filter(|t| *t > now);
             if slot.status.idle && slot.status.ev_seen >= slot.last_ev {
                 let since = *slot.idle_since.get_or_insert(now);
-                if now.duration_since(since) >= LINGER {
+                if let Some(w) = warm {
+                    st.wake(w);
+                } else if now.duration_since(since) >= LINGER {
                     end = st.ui.take();
                 } else {
                     st.wake(since + LINGER);
@@ -498,6 +571,7 @@ impl Service {
                         show_ev: 0,
                         idle_since: None,
                         spawned: Instant::now(),
+                        warm_until: None,
                         last_state: None,
                         last_state_at: None,
                     }
@@ -595,6 +669,43 @@ impl Service {
             Cmd::UpdateAuto(on) => self.0.upd.set_auto(on),
         }
     }
+}
+
+/// `HUCK_TEST_POPUP=<ms>[,<ms>…]`: tray clicks without the mouse, through the
+/// same call as a real left click ([`Service::popup`] with the icon's
+/// rectangle), at these times after the start, or after the first friend is
+/// saved with `HUCK_TEST_POPUP_WHEN=friend`. A second click closes the popup.
+/// `HUCK_TEST_POPUP_HOVER=<ms>`: the mouse "enters" the icon this long before
+/// each click ([`Service::warm`], as the real `Enter` event does).
+#[cfg(feature = "testhooks")]
+fn test_popup_clicks(svc: Service) {
+    let Ok(list) = std::env::var("HUCK_TEST_POPUP") else { return };
+    let times: Vec<u64> = list.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+    let want_friend = std::env::var("HUCK_TEST_POPUP_WHEN").as_deref() == Ok("friend");
+    let hover = std::env::var("HUCK_TEST_POPUP_HOVER").ok().and_then(|v| v.parse::<u64>().ok());
+    std::thread::spawn(move || {
+        if want_friend {
+            let t0 = Instant::now();
+            while !svc.0.eng.with(|m| m.contacts.iter().any(|c| c.kind == huck::model::ContactKind::Friend)) {
+                if t0.elapsed() > Duration::from_secs(180) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        let base = Instant::now();
+        for ms in times {
+            let at = base + Duration::from_millis(ms);
+            if let Some(h) = hover {
+                std::thread::sleep(at.checked_sub(Duration::from_millis(h)).unwrap_or(base).saturating_duration_since(Instant::now()));
+                trace("test-popup-hover");
+                svc.warm();
+            }
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+            trace("test-popup-click");
+            svc.popup(None);
+        }
+    });
 }
 
 fn describe(r: &Result<Option<Result<ToService, ipc::RecvErr>>, tokio::time::error::Elapsed>) -> String {

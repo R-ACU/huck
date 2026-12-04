@@ -70,21 +70,80 @@ pub fn signal_show(data_dir: &Path) {
 
 /// Spawn a thread that calls `on_show` whenever a second start signals us.
 pub fn listen_show(data_dir: &Path, on_show: impl Fn() + Send + 'static) {
-    let name = show_event_name(data_dir);
+    listen_event(show_event_name(data_dir), "huck-show", on_show);
+}
+
+fn quit_event_name(data_dir: &Path) -> HSTRING {
+    HSTRING::from(format!("Local\\{}.Quit.{}", crate::brand::APP_NAME, dir_key(data_dir)))
+}
+
+/// Ask the service on `data_dir` to quit (installer, uninstaller). Services
+/// before this signal existed do not listen; see `install::stop_service`.
+pub fn signal_quit(data_dir: &Path) {
+    let name = quit_event_name(data_dir);
+    unsafe {
+        if let Ok(h) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(name.as_ptr())) {
+            let _ = SetEvent(h);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+/// Spawn a thread that calls `on_quit` when the installer or uninstaller asks.
+pub fn listen_quit(data_dir: &Path, on_quit: impl Fn() + Send + 'static) {
+    listen_event(quit_event_name(data_dir), "huck-quit", on_quit);
+}
+
+fn listen_event(name: HSTRING, thread: &str, f: impl Fn() + Send + 'static) {
     let h = unsafe { CreateEventW(None, false, false, PCWSTR(name.as_ptr())) };
     let Ok(h) = h else { return };
     let raw = h.0 as usize;
     std::thread::Builder::new()
-        .name("huck-show".into())
+        .name(thread.into())
+        .stack_size(64 * 1024)
         .spawn(move || loop {
             let h = HANDLE(raw as *mut _);
             let r = unsafe { WaitForSingleObject(h, INFINITE) };
             if r.0 != 0 {
                 break;
             }
-            on_show();
+            f();
         })
         .ok();
+}
+
+/// Full path of the exe of process `pid`.
+pub fn process_image(pid: u32) -> Option<PathBuf> {
+    use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let r = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(h);
+        r.ok()?;
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+    }
+}
+
+/// End process `pid` right away (a service that did not quit when asked).
+pub fn terminate(pid: u32) {
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+            let _ = TerminateProcess(h, 1);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+/// Our AppUserModelID (also in the Start menu shortcut), so taskbar buttons,
+/// pins and the shortcut belong together.
+pub fn set_aumid() {
+    use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(crate::brand::AUMID));
+    }
 }
 
 /// Let `pid` (or any process for `None`) take the foreground: the service got the
@@ -167,50 +226,27 @@ pub fn rename_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
     unsafe { MoveFileExW(&s, &d, MOVE_FILE_FLAGS(0)) }.map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))
 }
 
-const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const RUN_VALUE: &str = crate::brand::APP_NAME;
-/// Entry of the former working name; removed whenever ours is written.
-const LEGACY_RUN_VALUE: &str = crate::brand::LEGACY_NAME;
-
-/// Autostart may only touch the registry in a release build on the real data folder.
-/// Debug builds and test instances (`HUCK_DATA_DIR`) never write it.
+/// Autostart may only touch the registry where `install::writes_allowed`
+/// says so: a release build on the real data folder, or a testhooks build with
+/// redirected targets (`HUCK_TEST_INSTALL_ROOT`). Debug builds and test
+/// instances (`HUCK_DATA_DIR`) never write the real `Run` key.
 pub fn autostart_allowed() -> bool {
-    !cfg!(debug_assertions) && crate::store::custom_data_dir().is_none()
+    crate::install::Targets::current().is_some_and(|t| crate::install::writes_allowed(&t))
 }
 
-/// Write or remove `HKCU\...\Run\Huck = "<exe>" --minimized`. Writing it also
+/// Write or remove `HKCU\...\Run\Huck = "<exe>" --minimized` (the running
+/// exe; for an installed app that is the installed one). Writing it also
 /// removes the old `Toss` entry, so the renamed app never starts twice.
 pub fn set_autostart(on: bool) -> std::io::Result<()> {
-    if !autostart_allowed() {
+    let Some(t) = crate::install::Targets::current().filter(crate::install::writes_allowed) else {
         return Ok(());
-    }
-    use windows::Win32::System::Registry::{
-        RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ,
     };
-    let key = HSTRING::from(RUN_KEY);
-    let val = HSTRING::from(RUN_VALUE);
-    unsafe {
-        if on {
-            let exe: PathBuf = std::env::current_exe()?;
-            let cmd = format!("\"{}\" --minimized", exe.display());
-            let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
-            let r = RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                &key,
-                &val,
-                REG_SZ.0,
-                Some(wide.as_ptr() as *const _),
-                (wide.len() * 2) as u32,
-            );
-            if r.is_err() {
-                return Err(std::io::Error::from_raw_os_error(r.0 as i32));
-            }
-            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, &key, &HSTRING::from(LEGACY_RUN_VALUE));
-        } else {
-            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, &key, &val);
-        }
+    if on {
+        let exe: PathBuf = std::env::current_exe()?;
+        crate::install::set_run(&t, Some(&exe))
+    } else {
+        crate::install::set_run(&t, None)
     }
-    Ok(())
 }
 
 /// Current clipboard text (for the "Paste" button in the add-friend dialog).

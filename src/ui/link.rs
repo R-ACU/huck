@@ -20,6 +20,18 @@ use huck::update::{self, Version};
 
 type Repaint = Arc<dyn Fn() + Send + Sync>;
 
+/// What the service asked for since the last pass.
+#[derive(Default, Debug)]
+pub struct Events {
+    /// Bring the main window up.
+    pub show: bool,
+    /// Main window with the settings.
+    pub settings: bool,
+    /// Tray clicks (icon rectangle each), in order: open or close the popup.
+    pub popups: Vec<Option<[i32; 4]>>,
+    pub notices: Vec<Notice>,
+}
+
 /// A command applied locally until the service acknowledged it.
 enum Opt {
     Settings(Settings),
@@ -260,19 +272,20 @@ impl Link {
         huck::code::encode_strs(&st.model.my_id, &st.model.token).unwrap_or_default()
     }
 
-    /// Events since the last call: "show the window" and notices. Marks them seen.
-    pub fn take_events(&self) -> (bool, Vec<Notice>) {
+    /// Events since the last call. Marks them seen.
+    pub fn take_events(&self) -> Events {
         let mut st = self.0.st.lock();
-        let mut show = false;
-        let mut notices = Vec::new();
+        let mut out = Events::default();
         for (seq, ev) in std::mem::take(&mut st.events) {
             st.ev_seen = st.ev_seen.max(seq);
             match ev {
-                Event::Show => show = true,
-                Event::Notice(n) => notices.push(n),
+                Event::Show => out.show = true,
+                Event::Settings => out.settings = true,
+                Event::Popup { tray } => out.popups.push(tray),
+                Event::Notice(n) => out.notices.push(n),
             }
         }
-        (show, notices)
+        out
     }
 
     pub fn ev_seen(&self) -> u64 {

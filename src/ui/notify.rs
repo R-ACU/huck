@@ -41,6 +41,8 @@ const RESTACK_TAU: f32 = 0.055;
 pub enum NKind {
     Offer(u64),
     Request(String),
+    /// An outgoing transfer started from the tray popup.
+    Out(u64),
 }
 
 #[derive(Debug, Clone)]
@@ -115,6 +117,19 @@ pub enum Phase {
     Gone,
 }
 
+/// The same for an outgoing transfer: waiting for the friend, sending, sent,
+/// declined or failed (shown), canceled by us (gone).
+pub fn out_phase(tr: Option<&Transfer>) -> Phase {
+    match tr.map(|t| &t.status) {
+        None => Phase::Gone,
+        Some(Status::Waiting) | Some(Status::Preparing) => Phase::Ask,
+        Some(Status::Running) | Some(Status::Verifying) => Phase::Progress,
+        Some(Status::Done) | Some(Status::Quarantined) => Phase::Done,
+        Some(Status::Canceled { by_me: true }) => Phase::Gone,
+        Some(_) => Phase::Ended,
+    }
+}
+
 pub fn phase(tr: Option<&Transfer>) -> Phase {
     match tr.map(|t| &t.status) {
         None => Phase::Gone,
@@ -176,12 +191,18 @@ impl Notifier {
                     let ph = phase(m.transfer(*tid));
                     (ph != Phase::Gone, ph)
                 }
+                NKind::Out(tid) => {
+                    let ph = out_phase(m.transfer(*tid));
+                    (ph != Phase::Gone, ph)
+                }
             };
             // the timer runs while the card rests and the mouse is elsewhere;
             // new content (accepted, finished) gets its own AUTO_HIDE
-            if ph != n.phase || n.hovered || n.hwnd.is_none() || n.shown < 1.0 {
+            // (started right here: a pass that sees a new phase may be the
+            // last one for a while, and the wake-up below needs the timer)
+            if n.hovered || n.hwnd.is_none() || n.shown < 1.0 {
                 n.idle_since = None;
-            } else if n.idle_since.is_none() {
+            } else if ph != n.phase || n.idle_since.is_none() {
                 n.idle_since = Some(now);
             }
             n.phase = ph;
@@ -226,11 +247,15 @@ impl Notifier {
         // GL start) never swallows the animation
         let dt = self.last_frame.map_or(0.0, |t| (now - t).as_secs_f32()).min(1.0 / 30.0);
         self.last_frame = Some(now);
+        // a card that came to rest this pass needs one more pass: only then
+        // does `prune` start its AUTO_HIDE timer (and ask for the wake-up)
+        let mut came_to_rest = false;
         for (i, n) in self.notes.iter_mut().enumerate() {
             if let Some((p, _)) = n.leaving.as_mut() {
                 *p = if i < MAX_VISIBLE { *p + dt / SLIDE_OUT.as_secs_f32() } else { 1.0 };
             } else if n.hwnd.is_some() && n.shown < 1.0 {
                 n.shown = (n.shown + dt / SLIDE_IN.as_secs_f32()).min(1.0);
+                came_to_rest |= n.shown >= 1.0;
             }
         }
         // anchor monitor: chosen when the first note of a stack appears
@@ -238,7 +263,7 @@ impl Notifier {
         let mg = th.toast_margin;
         let pid = std::process::id();
         let mut bottom = area.bottom as f32 - (EDGE - mg) * scale;
-        let mut animating = false;
+        let mut animating = came_to_rest;
         for n in self.notes.iter_mut().take(MAX_VISIBLE) {
             let title = format!("{} {} {}", brand::APP_NAME, pid, n.key);
             // physical px use the note's own viewport scale once known (a window
@@ -464,6 +489,7 @@ pub fn card(ui: &mut Ui, m: &Model, kind: &NKind, actions: &mut Vec<Action>) -> 
     let salt = match kind {
         NKind::Offer(t) => format!("o{t}"),
         NKind::Request(p) => format!("r{p}"),
+        NKind::Out(t) => format!("s{t}"),
     };
     let resp = ui.push_id(salt, |ui| frame.show(ui, |ui| {
         // egui adds the stroke to the frame's size: margins plus line on both sides
@@ -473,6 +499,12 @@ pub fn card(ui: &mut Ui, m: &Model, kind: &NKind, actions: &mut Vec<Action>) -> 
             NKind::Request(pid) => request_body(ui, m, pid, actions),
             NKind::Offer(tid) => match m.transfer(*tid) {
                 Some(tr) => offer_body(ui, m, tr, actions),
+                None => {
+                    ui.add_space(1.0);
+                }
+            },
+            NKind::Out(tid) => match m.transfer(*tid) {
+                Some(tr) => out_body(ui, m, tr, actions),
                 None => {
                     ui.add_space(1.0);
                 }
@@ -701,6 +733,46 @@ fn progress_block(ui: &mut Ui, tr: &Transfer) {
     let gl = left.map(|s| w::galley(ui, s, font(th.fs_small, W::Regular), th.muted));
     let (r, _) = ui.allocate_exact_size(Vec2::new(width, w::line_h(th.fs_speed)), Sense::hover());
     w::baseline_pair(ui.painter(), r, gs, gl);
+}
+
+/// Outgoing transfer (started from the tray popup): "To Finn", the file,
+/// waiting or progress with Cancel, then "sent" or what went wrong.
+fn out_body(ui: &mut Ui, m: &Model, tr: &Transfer, actions: &mut Vec<Action>) {
+    let th = th();
+    let tx = t();
+    who_row(ui, m, &tr.peer, tx.to_name, actions);
+    ui.add_space(12.0);
+    let (file_ic, name, sub) = what(tr);
+    let open_app = || (icons::EXTERNAL_LINK, FootText::Plain(fill(tx.open_app, &[])), Action::OpenApp(tr.peer.clone()));
+    match out_phase(Some(tr)) {
+        Phase::Ask => {
+            let line = if tr.status == Status::Preparing { format!("{} …", tx.preparing) } else { format!("{sub} · {}", tx.waiting_for_them) };
+            file_line(ui, file_ic, th.accent, &name, &line);
+            ui.add_space(14.0);
+            acts(ui, vec![(Btn::new(tx.cancel).icon(icons::X), Action::Cancel(tr.id))], actions);
+            footer(ui, None, Some(open_app()), actions);
+        }
+        Phase::Progress => {
+            let of = progress_parts(tr).0;
+            file_line(ui, file_ic, th.accent, &name, if of.is_empty() { &sub } else { &of });
+            ui.add_space(14.0);
+            progress_block(ui, tr);
+            ui.add_space(14.0);
+            acts(ui, vec![(Btn::new(tx.cancel).icon(icons::X), Action::Cancel(tr.id))], actions);
+        }
+        Phase::Done => {
+            file_line(ui, icons::CHECK, th.accent, &name, &format!("{sub} · {}", tx.sent));
+            footer(ui, None, Some(open_app()), actions);
+        }
+        Phase::Ended | Phase::Gone => {
+            let msg = match &tr.status {
+                Status::Declined => fill(tx.declined_by_them, &[("name", &m.name_of(&tr.peer))]),
+                Status::Failed { reason } => format!("{} · {reason}", tx.toast_failed),
+                _ => tx.toast_canceled.to_string(),
+            };
+            file_line(ui, file_ic, th.muted, &name, &msg);
+        }
+    }
 }
 
 fn offer_body(ui: &mut Ui, m: &Model, tr: &Transfer, actions: &mut Vec<Action>) {

@@ -7,6 +7,7 @@ pub mod code;
 pub mod engine;
 pub mod fmt;
 pub mod i18n;
+pub mod install;
 pub mod ipc;
 pub mod model;
 pub mod proto;

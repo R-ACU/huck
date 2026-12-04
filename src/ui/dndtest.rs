@@ -18,7 +18,9 @@
 //! 1500), `HUCK_TEST_DROP_HOLD` (ms between enter and drop, default 800).
 //! `HUCK_TEST_DROP_WHEN=friend` waits until a friend is selected (two-instance
 //! run: the drop must go straight to them). Every step is written to stderr as
-//! a trace line (`HUCK_TRACE=1`).
+//! a trace line (`HUCK_TRACE=1`). `HUCK_TEST_DROP_TARGET=popup` drops onto the
+//! tray popup instead (title `Huck popup <pid>`), once it is open (the service
+//! opens it with `HUCK_TEST_POPUP`).
 
 use super::link::trace;
 use super::win::HWND;
@@ -47,6 +49,8 @@ pub struct DropTest {
     stage: Stage,
     /// Wait for a selected friend first.
     pub want_friend: bool,
+    /// Drop onto the tray popup, not the main window.
+    pub popup: bool,
 }
 
 impl DropTest {
@@ -64,6 +68,7 @@ impl DropTest {
             ready_at: None,
             stage: Stage::Waiting,
             want_friend: std::env::var("HUCK_TEST_DROP_WHEN").as_deref() == Ok("friend"),
+            popup: std::env::var("HUCK_TEST_DROP_TARGET").as_deref() == Ok("popup"),
         })
     }
 
@@ -111,7 +116,12 @@ impl DropTest {
         let mut buf = [0u16; 128];
         let n = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
         let title = String::from_utf16_lossy(&buf[..n]);
-        let own = pid == std::process::id() && title == huck::brand::APP_NAME;
+        let want = if self.popup {
+            format!("{} popup {}", huck::brand::APP_NAME, std::process::id())
+        } else {
+            huck::brand::APP_NAME.to_string()
+        };
+        let own = pid == std::process::id() && title == want;
         trace(&format!("dndtest target hwnd {:?} pid {pid} (own {}) title {title:?} ok {own}", hwnd.0, std::process::id()));
         if !own {
             return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x80070005u32 as i32)));

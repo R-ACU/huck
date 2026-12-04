@@ -5,11 +5,18 @@
 #   -mode staged  one instance without friends (onboarded): the drop is staged
 #   -mode friend  B in the tray (auto accept), A pairs with B and shows its window;
 #                 once B is A's selected friend, A drops: the files go straight to B
+#   -target popup (with -mode friend) A runs in the tray only; once B is its
+#                 friend the service "clicks" the tray icon (HUCK_TEST_POPUP), the
+#                 popup opens and the drop lands on it. -pick after: dropped files
+#                 are staged, then the first friend is clicked; -pick before: the
+#                 friend is picked first and the drop sends at once. The popup
+#                 then shows "Sent to" and closes; check with dnd-check.py <base> popup
 # Paths default to a throwaway file plus a throwaway folder tree (nested, empty
 # sub folder, umlauts, one bigger file) under the run folder.
 # Prints "<base> <pidA> [<pidB>]" (service PIDs). Check with tools\dnd-check.py,
 # then stop the instances by these PIDs only (UI processes are their children).
-param([string]$exe, [ValidateSet('staged', 'friend')][string]$mode = 'staged', [string[]]$paths)
+param([string]$exe, [ValidateSet('staged', 'friend')][string]$mode = 'staged', [string[]]$paths,
+      [ValidateSet('main', 'popup')][string]$target = 'main', [ValidateSet('before', 'after')][string]$pick = 'after')
 if (-not $exe) {
     $root = Split-Path -Parent $PSScriptRoot
     Push-Location $root
@@ -45,11 +52,19 @@ if ($mode -eq 'friend') {
     $pb = Start-Process $exe -ArgumentList '--minimized' -PassThru -RedirectStandardError "$base\b-err.txt" -RedirectStandardOutput "$base\b-out.txt"
     Start-Sleep -Seconds 2
     Remove-Item Env:HUCK_AUTO_ACCEPT
-    $env:HUCK_TEST_ADD = $code; $env:HUCK_TEST_DROP_WHEN = 'friend'
+    $env:HUCK_TEST_ADD = $code
+    if ($target -eq 'popup') {
+        $env:HUCK_TEST_POPUP = '500'; $env:HUCK_TEST_POPUP_WHEN = 'friend'
+        $env:HUCK_TEST_DROP_TARGET = 'popup'; $env:HUCK_TEST_POPUP_PICK = $pick; $env:HUCK_TEST_POPUP_NOFOCUS = '1'
+    } else {
+        $env:HUCK_TEST_DROP_WHEN = 'friend'
+    }
 }
 $env:HUCK_DATA_DIR = "$base\a\data"; $env:HUCK_DOWNLOAD_DIR = "$base\a\dl"
 $env:HUCK_TEST_DROP = ($paths -join '|')
-# without --minimized: the service opens the window right away
-$pa = Start-Process $exe -PassThru -RedirectStandardError "$base\a-err.txt" -RedirectStandardOutput "$base\a-out.txt"
-foreach ($v in 'HUCK_TEST_ADD', 'HUCK_TEST_DROP', 'HUCK_TEST_DROP_WHEN', 'HUCK_TRACE', 'HUCK_DATA_DIR', 'HUCK_DOWNLOAD_DIR') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
+# without --minimized: the service opens the window right away; the popup run stays in the tray
+$sp = @{ FilePath = $exe; PassThru = $true; RedirectStandardError = "$base\a-err.txt"; RedirectStandardOutput = "$base\a-out.txt" }
+if ($target -eq 'popup') { $sp.ArgumentList = '--minimized' }
+$pa = Start-Process @sp
+foreach ($v in 'HUCK_TEST_ADD', 'HUCK_TEST_DROP', 'HUCK_TEST_DROP_WHEN', 'HUCK_TEST_DROP_TARGET', 'HUCK_TEST_POPUP', 'HUCK_TEST_POPUP_WHEN', 'HUCK_TEST_POPUP_PICK', 'HUCK_TEST_POPUP_NOFOCUS', 'HUCK_TRACE', 'HUCK_DATA_DIR', 'HUCK_DOWNLOAD_DIR') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
 if ($mode -eq 'friend') { "$base $($pa.Id) $($pb.Id)" } else { "$base $($pa.Id)" }

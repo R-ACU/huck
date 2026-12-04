@@ -10,7 +10,7 @@ mod ui;
 
 use std::time::Duration;
 use huck::update::{self, Updater};
-use huck::{store, sys, Engine, Options};
+use huck::{install, store, sys, Engine, Options};
 
 fn arg_val(name: &str) -> Option<String> {
     let prefix = format!("--{name}=");
@@ -31,6 +31,24 @@ fn main() -> anyhow::Result<()> {
     if let Some(spec) = arg_val("shot") {
         return ui::run_shot(spec);
     }
+    sys::set_aumid();
+    #[cfg(feature = "testhooks")]
+    if let Some(path) = arg_val("inspect-lnk") {
+        // test check of a shortcut the installer wrote: target, icon, AppUserModelID
+        let s = install::read_shortcut(std::path::Path::new(&path))?;
+        println!(
+            "{}",
+            serde_json::json!({
+                "target": s.target, "args": s.args, "icon": s.icon, "icon_index": s.icon_index,
+                "workdir": s.workdir, "description": s.description, "aumid": s.aumid,
+            })
+        );
+        return Ok(());
+    }
+    // `--uninstall` (also from "Apps" in the Windows settings)
+    if has_flag("uninstall") {
+        return ui::run_uninstall();
+    }
     // UI process: window and notifications for the running service.
     if has_flag("ui") {
         let res = ui::run_process(arg_val("service").and_then(|p| p.parse().ok()));
@@ -48,6 +66,24 @@ fn main() -> anyhow::Result<()> {
         .build()?;
 
     let data_dir = store::data_dir();
+
+    // Started by hand from outside the install folder (Downloads): offer to
+    // install, unless this very exe is already running as the service.
+    #[allow(unused_mut)]
+    let mut interactive = !has_flag("minimized") && arg_val("after-update").is_none();
+    #[cfg(feature = "testhooks")]
+    {
+        interactive &= arg_val("export-code").is_none();
+    }
+    if let (Some(t), Ok(exe)) = (install::Targets::current(), std::env::current_exe()) {
+        if install::setup_wanted(&exe, &t, install::writes_allowed(&t), interactive) {
+            let same = install::running_service(&data_dir).and_then(sys::process_image).is_some_and(|p| install::same_path(&p, &exe));
+            if !same {
+                drop(rt);
+                return ui::run_setup(t);
+            }
+        }
+    }
 
     #[cfg(feature = "testhooks")]
     if let Some(path) = arg_val("export-code") {
@@ -86,8 +122,13 @@ fn main() -> anyhow::Result<()> {
             Err(e) => eprintln!("[huck] could not take over {}: {e}", from.display()),
         }
     }
-    // `<exe>.old` from the last update
+    // `<exe>.old` from the last update; an installed copy keeps "Apps" current
     if let Ok(exe) = std::env::current_exe() {
+        if let Some(t) = install::Targets::current().filter(install::writes_allowed) {
+            if install::refresh_entry(&t, &exe, env!("CARGO_PKG_VERSION")) {
+                eprintln!("[huck] uninstall entry now shows {}", env!("CARGO_PKG_VERSION"));
+            }
+        }
         update::cleanup_later(exe);
     }
 
@@ -101,6 +142,12 @@ fn main() -> anyhow::Result<()> {
         opts.auto_accept_requests = auto == "1";
     }
     let eng = Engine::open(opts, rt.handle().clone())?;
+    // `--autostart=on|off`: the choice from the install screen
+    if let Some(v) = arg_val("autostart") {
+        let mut s = eng.with(|m| m.settings.clone());
+        s.autostart = v == "on";
+        eng.set_settings(s);
+    }
     eng.start();
     let autostart = eng.with(|m| m.settings.autostart);
     let _ = sys::set_autostart(autostart);

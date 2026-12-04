@@ -102,7 +102,7 @@ impl Stage {
     }
 
     /// Files and bytes so far, and whether a folder is still being counted.
-    fn totals(&self) -> (u64, u64, bool) {
+    pub fn totals(&self) -> (u64, u64, bool) {
         self.items.iter().fold((0, 0, false), |(n, b, busy), s| match s.stats {
             Some((sn, sb)) => (n + sn, b + sb, busy),
             None => (n, b, true),
