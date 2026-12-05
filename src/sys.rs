@@ -170,12 +170,29 @@ pub fn wait_process_exit(pid: u32, timeout: std::time::Duration) -> bool {
 }
 
 /// Open a file or folder with its default handler.
+///
+/// Goes through the item's exact ID list, never through a path string:
+/// ShellExecute with "...\Downloads\Huck" runs "...\Downloads\Huck.exe" when
+/// one lies next to the folder (and the same for an extensionless file).
 pub fn open_path(p: &Path) {
-    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    let file = HSTRING::from(p.as_os_str());
+    let Ok(abs) = std::path::absolute(p) else { return };
+    let file = HSTRING::from(abs.as_os_str());
     unsafe {
-        ShellExecuteW(None, &HSTRING::from("open"), &file, None, None, SW_SHOWNORMAL);
+        let pidl = ILCreateFromPathW(&file);
+        if pidl.is_null() {
+            return;
+        }
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_INVOKEIDLIST,
+            lpIDList: pidl as *mut _,
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        let _ = ShellExecuteExW(&mut info);
+        ILFree(Some(pidl));
     }
 }
 
@@ -194,9 +211,25 @@ pub fn show_in_folder(p: &Path) {
         open_path(p);
         return;
     }
-    let _ = std::process::Command::new("explorer.exe")
-        .arg(format!("/select,{}", p.display()))
-        .spawn();
+    // No `explorer /select,<path>`: Command quotes the whole argument once the
+    // name has a space, Explorer cannot parse that and opens Documents instead.
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+    let Ok(abs) = std::path::absolute(p) else { return };
+    let file = HSTRING::from(abs.as_os_str());
+    unsafe {
+        // Already initialised on the UI thread (S_FALSE or a mode clash): fine either way.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let pidl = ILCreateFromPathW(&file);
+        if pidl.is_null() {
+            if let Some(dir) = abs.parent() {
+                open_path(dir);
+            }
+            return;
+        }
+        let _ = SHOpenFolderAndSelectItems(pidl, None, 0);
+        ILFree(Some(pidl));
+    }
 }
 
 /// Move without overwriting; works across volumes. Fails if `dst` exists.
