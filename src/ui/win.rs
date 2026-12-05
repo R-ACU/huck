@@ -69,6 +69,7 @@ pub fn make_frameless(hwnd: HWND) -> bool {
             return false;
         }
         SetWindowLongPtrW(hwnd, GWL_STYLE, want);
+        full_client(hwnd);
         let policy = DWMNCRP_DISABLED;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, &policy as *const _ as _, 4);
         // DWMWA_COLOR_NONE: no Windows 11 border around the window
@@ -76,6 +77,27 @@ pub fn make_frameless(hwnd: HWND) -> bool {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &none as *const _ as _, 4);
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         true
+    }
+}
+
+/// egui-winit turns on winit's "undecorated shadow" for every undecorated
+/// window, and winit then moves the client area 1 px down in `WM_NCCALCSIZE`.
+/// DWM paints that 1 px strip at the top white (the line over the popup and
+/// notifications). Our own `WM_NCCALCSIZE` makes the client area the whole
+/// window. Installing it twice only replaces the same subclass.
+fn full_client(hwnd: HWND) {
+    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::WM_NCCALCSIZE;
+    unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM, _id: usize, _data: usize) -> LRESULT {
+        if msg == WM_NCCALCSIZE && w.0 != 0 {
+            // rgrc[0] is the proposed window rectangle: keep it as the client area
+            return LRESULT(0);
+        }
+        unsafe { DefSubclassProc(h, msg, w, l) }
+    }
+    unsafe {
+        let _ = SetWindowSubclass(hwnd, Some(proc), 0x4855_434B, 0);
     }
 }
 
@@ -209,6 +231,14 @@ pub fn set_topmost_rect(hwnd: HWND, r: [i32; 4]) {
     }
 }
 
+/// Show a hidden window without taking the focus.
+pub fn show_noactivate(hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+}
+
 /// The tray popup: topmost, out of Alt+Tab and the taskbar, but it may take
 /// focus (it was opened on purpose; unlike notifications).
 pub fn make_popup(hwnd: HWND) {
@@ -234,8 +264,37 @@ pub fn is_foreground(hwnd: HWND) -> bool {
     unsafe { GetForegroundWindow() == hwnd }
 }
 
-/// Is a mouse button held down right now (a click or a drag in progress)?
-pub fn mouse_down() -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
-    unsafe { [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|k| (GetAsyncKeyState(k.0 as i32) as u16) & 0x8000 != 0) }
+/// The window Ctrl+V was last pressed in (0: none).
+static PASTE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Watch a window for Ctrl+V (and Shift+Insert). egui-winit turns that key
+/// into a text paste only and drops it when the clipboard holds no text, so
+/// files copied in Explorer would never arrive. The key still goes on to
+/// winit. Installing it twice only replaces the same subclass.
+pub fn watch_paste(hwnd: HWND) {
+    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_INSERT, VK_MENU, VK_SHIFT, VK_V};
+    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
+    unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM, _id: usize, _data: usize) -> LRESULT {
+        if msg == WM_KEYDOWN && (l.0 >> 30) & 1 == 0 {
+            let down = |k: u16| unsafe { GetKeyState(k as i32) } < 0;
+            let key = w.0 as u16;
+            let ctrl_v = key == VK_V.0 && down(VK_CONTROL.0) && !down(VK_MENU.0) && !down(VK_SHIFT.0);
+            let shift_ins = key == VK_INSERT.0 && down(VK_SHIFT.0) && !down(VK_CONTROL.0);
+            if ctrl_v || shift_ins {
+                PASTE.store(h.0 as isize, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        unsafe { DefSubclassProc(h, msg, w, l) }
+    }
+    unsafe {
+        let _ = SetWindowSubclass(hwnd, Some(proc), 0x4855_5056, 0);
+    }
+}
+
+/// Was Ctrl+V pressed in this window since the last call?
+pub fn take_paste(hwnd: HWND) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    PASTE.compare_exchange(hwnd.0 as isize, 0, Relaxed, Relaxed).is_ok()
 }

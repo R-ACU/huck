@@ -61,7 +61,6 @@ pub struct HuckApp {
     pub notifier: Notifier,
     /// Tray popup while it is open (or sliding away).
     pub popup: Option<super::popup::Popup>,
-    pub popup_gate: super::popup::Gate,
     /// Sent from the popup: its notification follows once the popup is gone.
     pub pending_out: Option<super::popup::PendingOut>,
     pub signals: Arc<Signals>,
@@ -147,7 +146,6 @@ impl HuckApp {
             shot_drag: false,
             notifier: Notifier::default(),
             popup: None,
-            popup_gate: super::popup::Gate::default(),
             pending_out: None,
             signals,
             shot,
@@ -692,6 +690,7 @@ impl eframe::App for HuckApp {
         if self.main_hwnd.is_none() {
             if let Some(h) = win::find_own_window(brand::APP_NAME) {
                 win::window_attribs(h);
+                win::watch_paste(h);
                 self.main_hwnd = Some(h);
             }
         }
@@ -797,6 +796,18 @@ impl HuckApp {
             self.add_dialog(&ctx);
         }
         // files dropped anywhere on the window: to the selected friend, or staged
+        // Ctrl+V outside a text field: copied files (or a picture) like a drop,
+        // a copied friend code opens "Paste code"
+        if self.main_hwnd.is_some_and(win::take_paste) && !self.onboarding() && !self.add_open && !ctx.memory(|m| m.focused().is_some()) {
+            let paths = sys::clipboard_paths();
+            super::link::trace(&format!("paste {} path(s)", paths.len()));
+            if !paths.is_empty() {
+                self.accept_drop(&ctx, paths);
+            } else if sys::clipboard_text().is_some_and(|c| c.trim().starts_with(huck::code::PREFIX)) {
+                self.view = View::Main;
+                self.open_add_with_clipboard();
+            }
+        }
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         let hovered = ctx.input(|i| !i.raw.hovered_files.is_empty()) || self.shot_drag;
         if !dropped.is_empty() {

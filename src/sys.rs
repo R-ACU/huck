@@ -276,3 +276,167 @@ pub fn clipboard_text() -> Option<String> {
         out
     }
 }
+
+/// What Ctrl+V can send: files and folders copied in Explorer (`CF_HDROP`),
+/// else a copied picture (a screenshot) saved as PNG under the temp folder.
+pub fn clipboard_paths() -> Vec<PathBuf> {
+    clipboard_files().unwrap_or_else(|| clipboard_image().into_iter().collect())
+}
+
+/// Files and folders copied in Explorer.
+fn clipboard_files() -> Option<Vec<PathBuf>> {
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard};
+    use windows::Win32::System::Ole::CF_HDROP;
+    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+    unsafe {
+        IsClipboardFormatAvailable(CF_HDROP.0 as u32).ok()?;
+        OpenClipboard(None).ok()?;
+        let out = (|| {
+            let h = GetClipboardData(CF_HDROP.0 as u32).ok()?;
+            let drop = HDROP(h.0);
+            let n = DragQueryFileW(drop, u32::MAX, None);
+            let mut paths = Vec::new();
+            for i in 0..n {
+                let len = DragQueryFileW(drop, i, None) as usize;
+                let mut buf = vec![0u16; len + 1];
+                let got = DragQueryFileW(drop, i, Some(&mut buf)) as usize;
+                paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..got])));
+            }
+            (!paths.is_empty()).then_some(paths)
+        })();
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+/// A copied picture as `%TEMP%\Huck paste\Pasted image <time>.png`. Older
+/// pasted pictures (a day and more) are removed on the way.
+fn clipboard_image() -> Option<PathBuf> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows::Win32::System::Ole::CF_DIB;
+    let dib = unsafe {
+        IsClipboardFormatAvailable(CF_DIB.0 as u32).ok()?;
+        OpenClipboard(None).ok()?;
+        let out = (|| {
+            let h = GetClipboardData(CF_DIB.0 as u32).ok()?;
+            let g = HGLOBAL(h.0);
+            let p = GlobalLock(g) as *const u8;
+            if p.is_null() {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(p, GlobalSize(g)).to_vec();
+            let _ = GlobalUnlock(g);
+            Some(bytes)
+        })();
+        let _ = CloseClipboard();
+        out?
+    };
+    let (w, h, rgba) = dib_to_rgba(&dib)?;
+    let dir = std::env::temp_dir().join(format!("{} paste", crate::brand::APP_NAME));
+    std::fs::create_dir_all(&dir).ok()?;
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        let day = std::time::Duration::from_secs(24 * 3600);
+        for e in rd.flatten() {
+            if e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|a| a > day) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let path = dir.join(format!("Pasted image {}.png", chrono::Local::now().format("%Y-%m-%d %H%M%S")));
+    image::save_buffer(&path, &rgba, w, h, image::ExtendedColorType::Rgba8).ok()?;
+    Some(path)
+}
+
+/// Uncompressed 24 or 32 bit DIB (`BITMAPINFOHEADER` or V5, bottom-up or
+/// top-down) to RGBA rows from the top. A 32 bit picture whose alpha is 0
+/// everywhere is opaque (most apps leave it empty).
+pub fn dib_to_rgba(d: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let u16_at = |o: usize| d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32_at = |o: usize| d.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let size = u32_at(0)? as usize;
+    let w = u32_at(4)? as i32;
+    let hh = u32_at(8)? as i32;
+    let bpp = u16_at(14)?;
+    let comp = u32_at(16)?;
+    let colors = u32_at(32)?;
+    if size < 40 || w <= 0 || hh == 0 || w > 32_768 || hh.unsigned_abs() > 32_768 || colors != 0 {
+        return None;
+    }
+    let (w, h, top_down) = (w as usize, hh.unsigned_abs() as usize, hh < 0);
+    let mut off = size;
+    match (bpp, comp) {
+        (24 | 32, 0) => {}
+        (32, 3) => {
+            // BI_BITFIELDS: only the usual BGRA layout
+            if u32_at(40)? != 0x00FF_0000 || u32_at(44)? != 0x0000_FF00 || u32_at(48)? != 0x0000_00FF {
+                return None;
+            }
+            if size == 40 {
+                off += 12;
+            }
+        }
+        _ => return None,
+    }
+    let px = bpp as usize / 8;
+    let stride = (w * bpp as usize).div_ceil(32) * 4;
+    let pixels = d.get(off..off + stride * h)?;
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let src = &pixels[(if top_down { y } else { h - 1 - y }) * stride..][..w * px];
+        for x in 0..w {
+            let s = &src[x * px..];
+            let o = &mut out[(y * w + x) * 4..][..4];
+            o.copy_from_slice(&[s[2], s[1], s[0], if px == 4 { s[3] } else { 255 }]);
+        }
+    }
+    if px == 4 && out.chunks(4).all(|p| p[3] == 0) {
+        out.chunks_mut(4).for_each(|p| p[3] = 255);
+    }
+    Some((w as u32, h as u32, out))
+}
+
+#[cfg(test)]
+mod dib_tests {
+    use super::dib_to_rgba;
+
+    fn header(w: i32, h: i32, bpp: u16) -> Vec<u8> {
+        let mut d = Vec::new();
+        d.extend(40u32.to_le_bytes());
+        d.extend(w.to_le_bytes());
+        d.extend(h.to_le_bytes());
+        d.extend(1u16.to_le_bytes());
+        d.extend(bpp.to_le_bytes());
+        d.extend([0u8; 24]);
+        d
+    }
+
+    #[test]
+    fn bottom_up_24_bit_with_padding() {
+        // 1x2: bottom row blue, top row red; each row padded to 4 bytes
+        let mut d = header(1, 2, 24);
+        d.extend([255, 0, 0, 0]);
+        d.extend([0, 0, 255, 0]);
+        let (w, h, px) = dib_to_rgba(&d).unwrap();
+        assert_eq!((w, h), (1, 2));
+        assert_eq!(px, vec![255, 0, 0, 255, 0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn top_down_32_bit_empty_alpha_is_opaque() {
+        let mut d = header(2, -1, 32);
+        d.extend([0, 255, 0, 0, 10, 20, 30, 0]);
+        let (_, _, px) = dib_to_rgba(&d).unwrap();
+        assert_eq!(px, vec![0, 255, 0, 255, 30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn rejects_short_or_odd_data() {
+        assert!(dib_to_rgba(&[0; 10]).is_none());
+        let mut d = header(4, 4, 24);
+        d.extend([0; 8]);
+        assert!(dib_to_rgba(&d).is_none());
+        assert!(dib_to_rgba(&header(1, 1, 8)).is_none());
+    }
+}

@@ -9,10 +9,10 @@
 //! plus `win::make_popup`). Unlike a notification it takes the focus. It sits
 //! on the monitor whose taskbar holds the clicked icon, a gap away from the
 //! taskbar and the screen edge, and reaches down to the taskbar: the card
-//! slides in from there (`SLIDE_IN`) and out again. It closes on Escape, on a
-//! second tray click and on a click elsewhere: losing the focus closes it once
-//! the mouse button is up again, so pressing on a file in Explorer and dragging
-//! it here keeps it open (see [`Blur`]).
+//! slides in from there (`SLIDE_IN`) and out again. It closes after sending,
+//! on Escape and on a second tray click, never on a click elsewhere: the user
+//! opens a folder in Explorer and drags a file over, and a stray click must not
+//! take the popup away. Being topmost, it stays in view meanwhile.
 
 use super::app::HuckApp;
 use super::logo::{self, Art};
@@ -32,9 +32,6 @@ pub const SLIDE_IN: Duration = Duration::from_millis(180);
 pub const SLIDE_OUT: Duration = Duration::from_millis(140);
 /// "Sent to Finn" stays this long, then the popup slides away.
 pub const SENT_FOR: Duration = Duration::from_millis(1000);
-/// A tray click this soon after the popup closed because of that very click
-/// (focus went to the taskbar) does not open it again.
-pub const REOPEN_GUARD: Duration = Duration::from_millis(500);
 /// Running transfers listed at the bottom.
 const MAX_TRANSFERS: usize = 2;
 const PAD: f32 = 14.0;
@@ -153,71 +150,15 @@ fn ease_in(t: f32) -> f32 {
 /// Why the popup went away.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Why {
-    /// Clicked elsewhere (or Alt+Tab).
-    Blur,
     Escape,
     /// Second tray click.
     Click,
+    /// The x in the head.
+    Button,
     /// "Sent to …" was shown.
     Sent,
     /// Went on in the main window ("Open Huck", settings, paste code, a transfer).
     App,
-}
-
-/// What a tray click does.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Click {
-    Open,
-    Close,
-    /// The click that just closed the popup (pressing the tray icon took the
-    /// focus away first): do not open it again.
-    Ignore,
-}
-
-/// Tray clicks: open, close, or nothing (see [`Click::Ignore`]).
-#[derive(Default)]
-pub struct Gate {
-    blurred_at: Option<Instant>,
-}
-
-impl Gate {
-    pub fn click(&mut self, open: bool, now: Instant) -> Click {
-        if open {
-            return Click::Close;
-        }
-        if self.blurred_at.take().is_some_and(|t| now.duration_since(t) < REOPEN_GUARD) {
-            return Click::Ignore;
-        }
-        Click::Open
-    }
-
-    pub fn closed(&mut self, why: Why, now: Instant) {
-        self.blurred_at = (why == Why::Blur).then_some(now);
-    }
-}
-
-/// Closing on a click elsewhere. Armed once the popup had the focus; losing
-/// it closes the popup when no mouse button is down (the click is over). A
-/// drag over the popup or an open file dialog disarms it: after a drop the
-/// popup stays until the user picks a friend in it (which focuses it again).
-#[derive(Default)]
-pub struct Blur {
-    armed: bool,
-}
-
-impl Blur {
-    /// True when the popup should close now.
-    pub fn step(&mut self, focused: bool, mouse_down: bool, drag_over: bool, dialog: bool) -> bool {
-        if focused {
-            self.armed = true;
-            return false;
-        }
-        if drag_over || dialog {
-            self.armed = false;
-            return false;
-        }
-        self.armed && !mouse_down
-    }
 }
 
 /// What was just sent (shown for [`SENT_FOR`]).
@@ -309,6 +250,8 @@ pub enum Act {
     Settings,
     CopyCode,
     PasteCode,
+    /// The x in the head.
+    Close,
     /// A transfer row: the main window with that contact.
     OpenContact(String),
 }
@@ -322,7 +265,6 @@ pub struct Popup {
     shown: f32,
     /// Sliding out 0..1, and why.
     leaving: Option<(f32, Why)>,
-    blur: Blur,
     region: Option<[i32; 4]>,
     last_frame: Option<Instant>,
     opened: Instant,
@@ -344,7 +286,6 @@ impl Popup {
             hwnd: None,
             shown: 0.0,
             leaving: None,
-            blur: Blur::default(),
             region: None,
             last_frame: None,
             opened: Instant::now(),
@@ -420,22 +361,15 @@ impl HuckApp {
             self.show_window(ctx);
             return;
         }
-        let open = self.popup.as_ref().is_some_and(Popup::is_open);
-        match self.popup_gate.click(open, Instant::now()) {
-            Click::Open => {
+        match self.popup.as_mut().filter(|p| p.is_open()) {
+            Some(p) => p.leave(Why::Click),
+            None => {
                 trace("popup-open");
                 self.popup = Some(Popup::new(tray));
                 self.eng.refresh_presence();
-                ctx.request_repaint();
             }
-            Click::Close => {
-                if let Some(p) = self.popup.as_mut() {
-                    p.leave(Why::Click);
-                }
-                ctx.request_repaint();
-            }
-            Click::Ignore => trace("popup-click-ignored"),
         }
+        ctx.request_repaint();
     }
 
     fn popup_send(&mut self, s: Send) {
@@ -480,7 +414,6 @@ impl HuckApp {
         if let Some((l, why)) = p.leaving {
             if l >= 1.0 {
                 trace(&format!("popup-gone {why:?}"));
-                self.popup_gate.closed(why, now);
                 ctx.request_repaint();
                 return;
             }
@@ -527,6 +460,9 @@ impl HuckApp {
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()
+            // hidden until it sits in place: winit first puts a new window at a
+            // default spot and size (a big blank window mid-screen for a moment)
+            .with_visible(p.hwnd.is_some())
             .with_taskbar(false)
             .with_resizable(false)
             .with_drag_and_drop(true)
@@ -565,7 +501,9 @@ impl HuckApp {
                 if let Some(h) = win::find_own_window(&title) {
                     win::make_frameless(h);
                     win::make_popup(h);
+                    win::watch_paste(h);
                     win::set_topmost_rect(h, pl.rect);
+                    win::show_noactivate(h);
                     // HUCK_TEST_POPUP_NOFOCUS=1 (testhooks): unattended runs never take the focus
                     #[cfg(feature = "testhooks")]
                     let nofocus = std::env::var("HUCK_TEST_POPUP_NOFOCUS").as_deref() == Ok("1");
@@ -604,8 +542,6 @@ impl HuckApp {
             let fg = p.hwnd.is_some_and(win::is_foreground);
             if esc && (focused || fg) {
                 p.leave(Why::Escape);
-            } else if p.blur.step(focused || fg, win::mouse_down(), hovering, p.pick_rx.is_some()) {
-                p.leave(Why::Blur);
             }
         }
 
@@ -614,6 +550,14 @@ impl HuckApp {
         if !dropped.is_empty() && p.is_open() {
             trace(&format!("popup dropped {}", dropped.len()));
             if let Some(s) = p.flow.files(ctx, &m, dropped) {
+                self.popup_send(s);
+            }
+        }
+        // Ctrl+V: copied files (or a picture), like a drop
+        if p.is_open() && p.hwnd.is_some_and(win::take_paste) {
+            let pasted = huck::sys::clipboard_paths();
+            trace(&format!("popup paste {}", pasted.len()));
+            if let Some(s) = p.flow.files(ctx, &m, pasted) {
                 self.popup_send(s);
             }
         }
@@ -653,6 +597,7 @@ impl HuckApp {
                     self.open_settings(None);
                     self.show_window(ctx);
                 }
+                Act::Close => p.leave(Why::Button),
                 Act::CopyCode => self.copy_code(ctx),
                 Act::PasteCode => {
                     p.leave(Why::App);
@@ -669,10 +614,10 @@ impl HuckApp {
         }
         p.flow.stage.poll();
 
-        // frames: while moving, while a click elsewhere may be closing it, while "Sent" shows
+        // frames: while moving, while "Sent" shows, while transfers run
         let moving = p.hwnd.is_none() || p.shown < 1.0 || p.leaving.is_some();
-        if moving || p.blur.armed && !(focused || p.hwnd.is_some_and(win::is_foreground)) {
-            ctx.request_repaint_after(Duration::from_millis(if moving { 0 } else { 30 }));
+        if moving {
+            ctx.request_repaint();
         } else if let Some(s) = &p.flow.sent {
             ctx.request_repaint_after(SENT_FOR.saturating_sub(s.at.elapsed()));
         } else if self.m.history.iter().any(|t| t.status.is_active()) {
@@ -751,11 +696,19 @@ impl HuckApp {
         let cy = head.center().y;
         let mark = logo::paint(ui.painter(), Pos2::new(head.left(), cy - th.logo_mark / 2.0), th.logo_mark, Art::Mark, egui::Color32::WHITE);
         logo::paint(ui.painter(), Pos2::new(mark.right() + 9.0, cy - th.logo_word / 2.0 - 0.5), th.logo_word, Art::Wordmark, egui::Color32::WHITE);
-        let gear = Rect::from_min_size(Pos2::new(head.right() - 30.0, cy - 15.0), Vec2::splat(30.0));
-        let resp = ui.interact(gear, ui.id().with("popup-gear"), Sense::click());
-        ui.painter().rect_filled(gear, th.r_btn, if resp.hovered() { th.s3 } else { th.s2 });
-        w::icon(ui.painter(), gear.center(), icons::SETTINGS, 15.0, if resp.hovered() { th.text } else { th.muted });
-        if resp.on_hover_text(tx.settings).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        // square icon buttons from the right: close, then settings
+        let square = |ui: &mut Ui, r: Rect, id: &str, icon: char, tip: &str| {
+            let resp = ui.interact(r, ui.id().with(id), Sense::click());
+            ui.painter().rect_filled(r, th.r_btn, if resp.hovered() { th.s3 } else { th.s2 });
+            w::icon(ui.painter(), r.center(), icon, 15.0, if resp.hovered() { th.text } else { th.muted });
+            resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+        };
+        let close = Rect::from_min_size(Pos2::new(head.right() - 30.0, cy - 15.0), Vec2::splat(30.0));
+        if square(ui, close, "popup-close", icons::X, tx.close) {
+            acts.push(Act::Close);
+        }
+        let gear = close.translate(Vec2::new(-36.0, 0.0));
+        if square(ui, gear, "popup-gear", icons::SETTINGS, tx.settings) {
             acts.push(Act::Settings);
         }
         let label = fill(tx.open_app, &[]);
@@ -1065,47 +1018,6 @@ mod tests {
         g.pick(&m, "finn");
         assert_eq!(g.sel, None);
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn tray_clicks() {
-        let mut g = Gate::default();
-        let t0 = Instant::now();
-        assert_eq!(g.click(false, t0), Click::Open);
-        assert_eq!(g.click(true, t0), Click::Close);
-        // the click on the tray icon took the focus first: that click must not reopen
-        g.closed(Why::Blur, t0);
-        assert_eq!(g.click(false, t0 + Duration::from_millis(200)), Click::Ignore);
-        // only once
-        assert_eq!(g.click(false, t0 + Duration::from_millis(300)), Click::Open);
-        // later clicks open again
-        g.closed(Why::Blur, t0);
-        assert_eq!(g.click(false, t0 + Duration::from_millis(900)), Click::Open);
-        // closed by Escape or after sending: the next click opens
-        g.closed(Why::Escape, t0);
-        assert_eq!(g.click(false, t0 + Duration::from_millis(10)), Click::Open);
-    }
-
-    #[test]
-    fn click_elsewhere() {
-        let mut b = Blur::default();
-        // never focused (foreground refused): never closes on its own
-        assert!(!b.step(false, false, false, false));
-        assert!(!b.step(true, false, false, false));
-        // focus gone, button still down: maybe a drag starts
-        assert!(!b.step(false, true, false, false));
-        // the drag reaches the popup: stays, also after the drop
-        assert!(!b.step(false, true, true, false));
-        assert!(!b.step(false, false, false, false));
-        // focused again (a friend clicked), then a plain click elsewhere
-        assert!(!b.step(true, false, false, false));
-        assert!(!b.step(false, true, false, false));
-        assert!(b.step(false, false, false, false));
-        // a file dialog of the popup does not close it
-        let mut b = Blur::default();
-        b.step(true, false, false, false);
-        assert!(!b.step(false, false, false, true));
-        assert!(!b.step(false, false, false, false));
     }
 
     #[test]
